@@ -1,0 +1,12 @@
+/* Only applied while music is playing, so the glow can show through the bar.
+   No tint: the colour engine caps brightness so white text stays above 4.5:1 contrast. */
+#panel.aura-bar-panel {
+  background-color: transparent;
+  transition-duration: 500ms;
+}
+
+/* Top-bar menu: dim the icon while the glow is switched off. */
+.aura-bar-indicator-off { opacity: 0.45; }
+.aura-bar-slider-label { min-width: 7.5em; }
+.aura-bar-value { min-width: 3em; text-align: right; color: rgba(255, 255, 255, 0.6); }
+.aura-bar-slider { min-width: 11em; }

@@ -1,0 +1,20 @@
+[package]
+name = "aura-helper"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92"
+description = "Listens to Spotify, analyses the music and emits calm colour frames for the Aura Bar GNOME extension"
+
+[dependencies]
+anyhow = "1"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+rustfft = "6"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = "2"
+zbus = "5"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true

@@ -1,0 +1,558 @@
+// Aura Bar: paints a music-reactive glow *behind* the top bar.
+//
+// All the music analysis happens in a separate program (aura-helper), so the
+// desktop never stutters. This file only:
+//   1. starts aura-helper and reads one JSON colour frame per line from it
+//   2. smooths between frames and hands the colours to a small GPU shader
+//   3. stays out of everyone's way: it never touches the panel's left/centre/right
+//      boxes (lyrics, RunCat...), and sits underneath the panel, not inside it.
+//   4. adds a small top-bar menu so you can control it (saved in GSettings).
+
+import GObject from 'gi://GObject';
+import GLib from 'gi://GLib';
+import Gio from 'gi://Gio';
+import Clutter from 'gi://Clutter';
+import St from 'gi://St';
+import Shell from 'gi://Shell';
+
+import * as Main from 'resource:///org/gnome/shell/ui/main.js';
+import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
+import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
+import {Slider} from 'resource:///org/gnome/shell/ui/slider.js';
+import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
+
+// AURA_HELPER lets a test session swap in a fake helper that sends synthetic music.
+const HELPER = GLib.getenv('AURA_HELPER') ?? GLib.build_filenamev([GLib.get_home_dir(), '.local', 'bin', 'aura-helper']);
+const PANEL_CLASS = 'aura-bar-panel';
+const STOPS = 5;
+const BANDS = 8;
+const SMOOTH_SECS = 0.05; // extra glide between the helper's 30 fps frames (colours)
+const SMOOTH_BANDS_SECS = 0.02; // equaliser needs to stay snappy
+const RESTART_SECS = 5;
+const NO_RIPPLE = 9;
+// The spill below the bar never gets more opaque than this, and its opacity does
+// not pulse with the beat (only its colour does), so whatever is underneath
+// (window titles, the desktop) never flashes.
+const SPILL_ALPHA = 0.55;
+// Bass bloom: on a big kick the glow below the bar stretches down and brightens,
+// deepest in the middle (where the bass sits), then eases back. Opacity does move
+// here, so it is rate-limited instead: at least BLOOM_GAP_SECS apart means at most
+// ~2 blooms per second, below WCAG's 3-flashes-per-second limit however strong.
+const BLOOM_STRETCH = 2.0;      // how much further down it reaches at full bloom (x glow height)
+const BLOOM_ALPHA = 0.8;        // opacity at full bloom (glow is SPILL_ALPHA)
+const BLOOM_ONLY_PX = 24;       // reach used when "Glow below bar" is off
+const BLOOM_GAP_SECS = 0.45;
+const BLOOM_KICK = 0.6;         // bass level (0..1) that counts as a big kick
+const BLOOM_ATTACK_SECS = 0.04;
+const BLOOM_RELEASE_SECS = 0.3;
+const MODES = [['study', 'Study', 'calm, slow'], ['flow', 'Flow', 'balanced'], ['vibe', 'Vibe', 'lively']];
+
+const DECLARATIONS = `
+uniform vec3 uB0; uniform vec3 uB1; uniform vec3 uB2; uniform vec3 uB3; uniform vec3 uB4;
+uniform vec3 uP0; uniform vec3 uP1; uniform vec3 uP2; uniform vec3 uP3; uniform vec3 uP4;
+uniform float uOpacity;
+uniform float uPulse;
+uniform vec4 uBandsLow;   // bands 0-3 (bass first)
+uniform vec4 uBandsHigh;  // bands 4-7
+uniform vec2 uRipple;     // ages (s) of the two latest beat ripples
+uniform float uRippleAmp;
+uniform float uReact;      // user's reactivity setting (1 = mode default)
+uniform float uBright;     // user's brightness setting (1 = brightest safe)
+uniform float uPanelFrac;  // share of this layer's height that is the bar itself
+uniform float uSpill;      // opacity of the glow below the bar (0 = off)
+uniform float uSpillFrac;  // share of this layer's height the resting glow uses
+uniform float uBloom;      // bass bloom, 0..1
+
+float hat(float pos, float j) { return max(0.0, 1.0 - abs(pos - j)); }
+float ring(float d, float age) { return exp(-pow((d - age * 1.8) / 0.10, 2.0)) * exp(-age / 0.45); }
+`;
+
+// Same maths as Frame::sample() / Frame::reaction() in the helper, which the
+// safety tests check. Every pixel is a mix of base and peak, so it stays safe
+// however strong the reaction is (the mix is clamped to 0..1).
+const FRAGMENT = `
+float x = clamp(cogl_tex_coord_in[0].s, 0.0, 1.0);
+float y = clamp(cogl_tex_coord_in[0].t, 0.0, 1.0);
+float t = x * 4.0;
+vec3 base; vec3 peak;
+if (t < 1.0)      { base = mix(uB0, uB1, t);       peak = mix(uP0, uP1, t); }
+else if (t < 2.0) { base = mix(uB1, uB2, t - 1.0); peak = mix(uP1, uP2, t - 1.0); }
+else if (t < 3.0) { base = mix(uB2, uB3, t - 2.0); peak = mix(uP2, uP3, t - 2.0); }
+else              { base = mix(uB3, uB4, t - 3.0); peak = mix(uP3, uP4, t - 3.0); }
+
+// Mirrored equaliser: bass in the centre, treble at the edges.
+float d = abs(x - 0.5) * 2.0;
+float pos = d * 7.0;
+float eq = uBandsLow.x * hat(pos, 0.0) + uBandsLow.y * hat(pos, 1.0) + uBandsLow.z * hat(pos, 2.0) + uBandsLow.w * hat(pos, 3.0)
+         + uBandsHigh.x * hat(pos, 4.0) + uBandsHigh.y * hat(pos, 5.0) + uBandsHigh.z * hat(pos, 6.0) + uBandsHigh.w * hat(pos, 7.0);
+float breath = uPulse * exp(-pow((x - 0.5) / 0.35, 2.0));
+float ripples = uRippleAmp * (ring(d, uRipple.x) + ring(d, uRipple.y));
+float react = clamp((eq + breath + ripples) * uReact, 0.0, 1.0);
+
+vec3 colour = mix(base, peak, react);
+if (y <= uPanelFrac) {
+    // The bar itself, with a thin equaliser hairline along its bottom edge.
+    float py = y / max(uPanelFrac, 1e-4);
+    colour = mix(colour, peak, smoothstep(0.80, 1.0, py) * clamp(0.25 + react, 0.0, 1.0));
+    float a = uOpacity;
+    cogl_color_out = vec4(colour * uBright * a, a);
+} else {
+    // Soft glow spilling below the bar. At rest only its colour moves; a bass
+    // bloom stretches it further down (most in the middle) and brightens it.
+    float b = uBloom * (0.35 + 0.65 * exp(-pow((x - 0.5) / 0.3, 2.0)));
+    float s = (y - uPanelFrac) / max(uSpillFrac * (1.0 + ${BLOOM_STRETCH.toFixed(2)} * b), 1e-4);
+    float fade = max(1.0 - s, 0.0);
+    float a = uOpacity * mix(uSpill, ${BLOOM_ALPHA.toFixed(2)}, b) * fade * fade;
+    cogl_color_out = vec4(mix(colour, peak, 0.35 + 0.45 * b) * uBright * a, a);
+}
+`;
+
+const AuraEffect = GObject.registerClass(
+class AuraEffect extends Shell.GLSLEffect {
+    _init(params) {
+        super._init(params);
+        this._base = [...Array(STOPS).keys()].map(i => this.get_uniform_location(`uB${i}`));
+        this._peak = [...Array(STOPS).keys()].map(i => this.get_uniform_location(`uP${i}`));
+        this._loc = {};
+        for (const name of ['uOpacity', 'uPulse', 'uBandsLow', 'uBandsHigh', 'uRipple', 'uRippleAmp', 'uReact', 'uBright', 'uPanelFrac', 'uSpill', 'uSpillFrac', 'uBloom'])
+            this._loc[name] = this.get_uniform_location(name);
+    }
+
+    vfunc_build_pipeline() {
+        this.add_glsl_snippet(Shell.SnippetHook.FRAGMENT, DECLARATIONS, FRAGMENT, true);
+    }
+
+    show(state, look) {
+        for (let i = 0; i < STOPS; i++) {
+            this.set_uniform_float(this._base[i], 3, state.base[i]);
+            this.set_uniform_float(this._peak[i], 3, state.peak[i]);
+        }
+        const l = this._loc;
+        this.set_uniform_float(l.uOpacity, 1, [state.op]);
+        this.set_uniform_float(l.uPulse, 1, [state.p]);
+        this.set_uniform_float(l.uBandsLow, 4, state.bands.slice(0, 4));
+        this.set_uniform_float(l.uBandsHigh, 4, state.bands.slice(4, 8));
+        this.set_uniform_float(l.uRipple, 2, state.rip);
+        this.set_uniform_float(l.uRippleAmp, 1, [look.ripples ? state.ra : 0]);
+        this.set_uniform_float(l.uReact, 1, [look.reactivity]);
+        this.set_uniform_float(l.uBright, 1, [look.brightness]);
+        this.set_uniform_float(l.uPanelFrac, 1, [look.panelFrac]);
+        this.set_uniform_float(l.uSpill, 1, [look.spill]);
+        this.set_uniform_float(l.uSpillFrac, 1, [look.spillFrac]);
+        this.set_uniform_float(l.uBloom, 1, [look.bloomOn ? state.bloom : 0]);
+        this.queue_repaint();
+    }
+});
+
+// A menu row with a label, a slider and the current value, e.g. "Brightness ──●── 80%".
+const SliderItem = GObject.registerClass(
+class SliderItem extends PopupMenu.PopupBaseMenuItem {
+    _init(label, {min, max, format, onChange}) {
+        super._init({activate: false});
+        this._min = min;
+        this._max = max;
+        this._format = format;
+        this.add_child(new St.Label({text: label, style_class: 'aura-bar-slider-label', y_align: Clutter.ActorAlign.CENTER}));
+        this.slider = new Slider(0);
+        this.slider.x_expand = true;
+        // Without a width of its own the slider shrinks to just its handle.
+        this.slider.add_style_class_name('aura-bar-slider');
+        this.add_child(this.slider);
+        this._value = new St.Label({style_class: 'aura-bar-value', y_align: Clutter.ActorAlign.CENTER});
+        this.add_child(this._value);
+        this.slider.connect('notify::value', () => {
+            const v = this.value;
+            this._value.text = format(v);
+            if (!this._syncing)
+                onChange(v);
+        });
+        // Arrow keys on the row move the slider.
+        this.connect('key-press-event', (_actor, event) => this.slider.vfunc_key_press_event(event));
+    }
+
+    get value() {
+        return this._min + this.slider.value * (this._max - this._min);
+    }
+
+    set value(v) {
+        this._syncing = true;
+        this.slider.value = (v - this._min) / (this._max - this._min);
+        this._value.text = this._format(v);
+        this._syncing = false;
+    }
+});
+
+const AuraIndicator = GObject.registerClass(
+class AuraIndicator extends PanelMenu.Button {
+    _init(ext) {
+        super._init(0.5, 'Aura Bar');
+        const settings = ext.getSettings();
+        this._settings = settings;
+        this._icon = new St.Icon({
+            gicon: Gio.icon_new_for_string(`${ext.path}/icons/aura-bar-symbolic.svg`),
+            style_class: 'system-status-icon',
+        });
+        this.add_child(this._icon);
+
+        this._enabled = new PopupMenu.PopupSwitchMenuItem('Aura Bar', true);
+        this._enabled.connect('toggled', (_item, on) => settings.set_boolean('enabled', on));
+        this.menu.addMenuItem(this._enabled);
+        this._status = new PopupMenu.PopupMenuItem('', {reactive: false});
+        this._status.label.style = 'font-size: 0.85em; color: rgba(255,255,255,0.55);';
+        this.menu.addMenuItem(this._status);
+
+        this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem('Mode'));
+        this._modes = MODES.map(([id, name, hint]) => {
+            const item = new PopupMenu.PopupMenuItem(`${name}  ·  ${hint}`);
+            item.connect('activate', () => settings.set_string('mode', id));
+            this.menu.addMenuItem(item);
+            return [id, item];
+        });
+
+        this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem('Look'));
+        const pct = v => `${Math.round(v * 100)}%`;
+        this._sliders = {
+            brightness: new SliderItem('Brightness', {min: 0.3, max: 1, format: pct,
+                onChange: v => settings.set_double('brightness', v)}),
+            reactivity: new SliderItem('Beat reaction', {min: 0, max: 2, format: pct,
+                onChange: v => settings.set_double('reactivity', v)}),
+            'glow-height': new SliderItem('Glow below bar', {min: 0, max: 48,
+                format: v => (Math.round(v) === 0 ? 'off' : `${Math.round(v)} px`),
+                onChange: v => settings.set_int('glow-height', Math.round(v))}),
+        };
+        for (const item of Object.values(this._sliders))
+            this.menu.addMenuItem(item);
+        this._ripples = new PopupMenu.PopupSwitchMenuItem('Beat ripples', true);
+        this._ripples.connect('toggled', (_item, on) => settings.set_boolean('ripples', on));
+        this.menu.addMenuItem(this._ripples);
+        this._bloom = new PopupMenu.PopupSwitchMenuItem('Bass bloom', true);
+        this._bloom.connect('toggled', (_item, on) => settings.set_boolean('bass-bloom', on));
+        this.menu.addMenuItem(this._bloom);
+
+        this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+        const reset = new PopupMenu.PopupMenuItem('Reset look to defaults');
+        reset.connect('activate', () => {
+            for (const key of ['brightness', 'reactivity', 'glow-height', 'ripples', 'bass-bloom'])
+                settings.reset(key);
+        });
+        this.menu.addMenuItem(reset);
+
+        settings.connectObject('changed', () => this._sync(), this);
+        this._sync();
+    }
+
+    setStatus(text) {
+        this._status.label.text = text;
+    }
+
+    _sync() {
+        const s = this._settings;
+        const on = s.get_boolean('enabled');
+        this._enabled.setToggleState(on);
+        this._ripples.setToggleState(s.get_boolean('ripples'));
+        this._bloom.setToggleState(s.get_boolean('bass-bloom'));
+        const mode = s.get_string('mode');
+        for (const [id, item] of this._modes)
+            item.setOrnament(id === mode ? PopupMenu.Ornament.DOT : PopupMenu.Ornament.NO_DOT);
+        // Don't fight the user's finger while they drag a slider.
+        for (const [key, item] of Object.entries(this._sliders)) {
+            const v = key === 'glow-height' ? s.get_int(key) : s.get_double(key);
+            if (!item.slider._dragging && Math.abs(item.value - v) > 0.004)
+                item.value = v;
+        }
+        for (const item of Object.values(this._sliders))
+            item._value.text = item._format(item.value);
+        if (on)
+            this._icon.remove_style_class_name('aura-bar-indicator-off');
+        else
+            this._icon.add_style_class_name('aura-bar-indicator-off');
+    }
+
+    destroy() {
+        this._settings.disconnectObject(this);
+        super.destroy();
+    }
+});
+
+function emptyState() {
+    const black = () => [...Array(STOPS)].map(() => [0, 0, 0]);
+    return {on: false, op: 0, p: 0, ra: 0, bands: Array(BANDS).fill(0), rip: [NO_RIPPLE, NO_RIPPLE], bloom: 0, base: black(), peak: black()};
+}
+
+export default class AuraBarExtension extends Extension {
+    enable() {
+        this._target = emptyState();
+        this._shown = emptyState();
+        this._interface = new Gio.Settings({schema_id: 'org.gnome.desktop.interface'});
+        this._settings = this.getSettings();
+        this._look = {brightness: 1, reactivity: 1, ripples: true, spill: SPILL_ALPHA, panelFrac: 1, spillFrac: 0, bloomOn: false};
+        this._bloomTarget = 0;
+        this._sinceBloom = BLOOM_GAP_SECS;
+        this._lastBass = 0;
+
+        // Our own layer, directly *under* the panel box: nothing inside the panel changes.
+        // It is as wide as the bar and a little taller (for the glow below it); it never
+        // takes clicks, so windows underneath work normally.
+        const panelBox = Main.layoutManager.panelBox;
+        this._layer = new St.Widget({name: 'aura-bar-layer', reactive: false, style: 'background-color: black;'});
+        this._effect = new AuraEffect();
+        this._layer.add_effect(this._effect);
+        panelBox.get_parent().insert_child_below(this._layer, panelBox);
+        for (const coordinate of [Clutter.BindCoordinate.X, Clutter.BindCoordinate.Y, Clutter.BindCoordinate.WIDTH])
+            this._layer.add_constraint(new Clutter.BindConstraint({source: panelBox, coordinate}));
+
+        // Hide with the panel (fullscreen apps) and in the Activities overview.
+        panelBox.connectObject(
+            'notify::visible', () => this._syncVisibility(),
+            'notify::height', () => this._syncLook(), this);
+        Main.overview.connectObject('showing', () => this._syncVisibility(), 'hidden', () => this._syncVisibility(), this);
+        // "Reduce animation" in Settings -> restart the helper in still mode.
+        this._interface.connectObject('changed::enable-animations', () => this._restartHelper(), this);
+        this._settings.connectObject(
+            'changed::enabled', () => this._syncEnabled(),
+            'changed::mode', () => this._restartHelper(),
+            'changed', () => this._syncLook(), this);
+
+        this._timeline = new Clutter.Timeline({actor: this._layer, duration: 1000, repeat_count: -1});
+        this._timeline.connect('new-frame', () => this._step(this._timeline.get_delta() / 1000));
+
+        this._indicator = new AuraIndicator(this);
+        Main.panel.addToStatusArea(this.uuid, this._indicator);
+        if (GLib.getenv('AURA_OPEN_MENU')) // test sessions only: show the menu for a screenshot
+            GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 3, () => (this._indicator?.menu.open(), GLib.SOURCE_REMOVE));
+
+        this._syncLook();
+        this._syncVisibility();
+        this._syncEnabled();
+    }
+
+    disable() {
+        this._stopHelper();
+        if (this._restartId) {
+            GLib.source_remove(this._restartId);
+            this._restartId = 0;
+        }
+        this._indicator?.destroy();
+        this._indicator = null;
+        this._timeline?.stop();
+        this._timeline = null;
+        Main.layoutManager.panelBox.disconnectObject(this);
+        Main.overview.disconnectObject(this);
+        this._interface?.disconnectObject(this);
+        this._interface = null;
+        this._settings?.disconnectObject(this);
+        this._settings = null;
+        Main.panel.remove_style_class_name(PANEL_CLASS);
+        this._layer?.destroy();
+        this._layer = null;
+        this._effect = null;
+        this._target = this._shown = null;
+    }
+
+    // ---- settings ------------------------------------------------------------
+
+    _syncEnabled() {
+        if (this._settings.get_boolean('enabled')) {
+            if (!this._proc)
+                this._startHelper();
+        } else {
+            // Stop listening completely (no CPU use) and fade the glow out.
+            this._stopHelper();
+            this._target = emptyState();
+            this._ensureAnimating();
+        }
+        this._updateStatus();
+    }
+
+    _syncLook() {
+        const s = this._settings;
+        const scale = St.ThemeContext.get_for_stage(global.stage).scale_factor;
+        const panelH = Main.layoutManager.panelBox.height;
+        const spillPx = s.get_int('glow-height') * scale;
+        const bloomOn = s.get_boolean('bass-bloom');
+        // The resting glow's reach, plus room for a bloom to stretch into.
+        const reachPx = spillPx > 0 ? spillPx : (bloomOn ? BLOOM_ONLY_PX * scale : 0);
+        const layerH = panelH + reachPx * (bloomOn ? 1 + BLOOM_STRETCH : 1);
+        this._layer.height = layerH;
+        this._look = {
+            brightness: s.get_double('brightness'),
+            reactivity: s.get_double('reactivity'),
+            ripples: s.get_boolean('ripples'),
+            spill: spillPx > 0 ? SPILL_ALPHA : 0,
+            panelFrac: layerH > 0 ? panelH / layerH : 1,
+            spillFrac: layerH > 0 ? reachPx / layerH : 0,
+            bloomOn,
+        };
+        if (this._timeline?.is_playing())
+            return; // next frame picks it up
+        this._effect.show(this._shown, this._look);
+    }
+
+    _updateStatus() {
+        if (!this._indicator)
+            return;
+        let text;
+        if (!this._settings.get_boolean('enabled'))
+            text = 'Off — not listening to anything';
+        else if (!this._proc)
+            text = 'aura-helper not running (run install.sh)';
+        else if (this._target.on)
+            text = 'Following the music';
+        else
+            text = 'Waiting for Spotify to play';
+        this._indicator.setStatus(text);
+    }
+
+    // ---- helper process ------------------------------------------------------
+
+    _startHelper() {
+        if (!this._settings.get_boolean('enabled'))
+            return;
+        if (!GLib.file_test(HELPER, GLib.FileTest.IS_EXECUTABLE)) {
+            console.warn(`Aura Bar: ${HELPER} not found; build it with "cargo build --release" in the helper folder`);
+            this._updateStatus();
+            return;
+        }
+        const argv = [HELPER, '--mode', this._settings.get_string('mode')];
+        if (!this._interface.get_boolean('enable-animations'))
+            argv.push('--static');
+
+        this._cancellable = new Gio.Cancellable();
+        // stderr is inherited, so helper errors land in the journal next to ours.
+        this._proc = Gio.Subprocess.new(argv, Gio.SubprocessFlags.STDOUT_PIPE);
+        this._stdout = new Gio.DataInputStream({base_stream: this._proc.get_stdout_pipe(), close_base_stream: true});
+        this._readLine(this._cancellable);
+        this._updateStatus();
+
+        const cancellable = this._cancellable;
+        this._proc.wait_async(cancellable, (proc, res) => {
+            try {
+                proc.wait_finish(res);
+            } catch (e) {
+                return; // cancelled because we stopped it on purpose
+            }
+            if (cancellable.is_cancelled())
+                return;
+            console.warn(`Aura Bar: helper exited (status ${proc.get_exit_status()}), restarting in ${RESTART_SECS}s`);
+            this._proc = null;
+            this._target = emptyState();
+            this._ensureAnimating();
+            this._updateStatus();
+            this._restartId = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, RESTART_SECS, () => {
+                this._restartId = 0;
+                this._startHelper();
+                return GLib.SOURCE_REMOVE;
+            });
+        });
+    }
+
+    _stopHelper() {
+        this._cancellable?.cancel();
+        this._cancellable = null;
+        this._proc?.force_exit();
+        this._proc = null;
+        this._stdout = null;
+    }
+
+    _restartHelper() {
+        this._stopHelper();
+        this._startHelper();
+    }
+
+    _readLine(cancellable) {
+        this._stdout.read_line_async(GLib.PRIORITY_DEFAULT, cancellable, (stream, res) => {
+            let line;
+            try {
+                [line] = stream.read_line_finish_utf8(res);
+            } catch (e) {
+                if (!e.matches(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED))
+                    console.warn(`Aura Bar: reading helper output failed: ${e.message}`);
+                return;
+            }
+            if (line === null || cancellable.is_cancelled())
+                return; // helper closed its output
+            try {
+                const frame = JSON.parse(line);
+                // Ripples move every screen frame (60 fps+), not just every helper frame:
+                // only take the helper's ages when a new beat started.
+                if (frame.rip[0] < this._shown.rip[0] - 0.05)
+                    this._shown.rip = [...frame.rip];
+                const wasOn = this._target.on;
+                this._target = frame;
+                if (wasOn !== frame.on)
+                    this._updateStatus();
+                this._ensureAnimating();
+            } catch (e) {
+                console.warn(`Aura Bar: ignoring bad frame: ${e.message}`);
+            }
+            this._readLine(cancellable);
+        });
+    }
+
+    // ---- drawing -------------------------------------------------------------
+
+    _ensureAnimating() {
+        this._syncVisibility();
+        if (this._timeline && !this._timeline.is_playing())
+            this._timeline.start();
+    }
+
+    _step(dt) {
+        const a = 1 - Math.exp(-Math.max(dt, 0) / SMOOTH_SECS);
+        const glide = (from, to) => from + (to - from) * a;
+        const s = this._shown, t = this._target;
+        s.op = glide(s.op, t.op);
+        s.p = glide(s.p, t.p);
+        s.ra = t.ra;
+        const fast = 1 - Math.exp(-Math.max(dt, 0) / SMOOTH_BANDS_SECS);
+        for (let b = 0; b < BANDS; b++)
+            s.bands[b] += (t.bands[b] - s.bands[b]) * fast;
+        s.rip = s.rip.map(age => Math.min(age + dt, NO_RIPPLE));
+        this._stepBloom(dt, t.on ? t.bands[0] : 0);
+        for (let i = 0; i < STOPS; i++) {
+            for (let k = 0; k < 3; k++) {
+                s.base[i][k] = glide(s.base[i][k], t.base[i][k]);
+                s.peak[i][k] = glide(s.peak[i][k], t.peak[i][k]);
+            }
+        }
+        this._effect.show(s, this._look);
+
+        // Fully faded out and the music stopped: stop drawing, use no CPU/GPU at all.
+        if (!t.on && t.op < 0.003 && s.op < 0.003) {
+            this._timeline.stop();
+            this._syncVisibility();
+        }
+    }
+
+    // A bloom starts when the bass jumps past BLOOM_KICK, never sooner than
+    // BLOOM_GAP_SECS after the previous one; it rises fast and eases back.
+    _stepBloom(dt, bass) {
+        const s = this._shown;
+        this._sinceBloom += dt;
+        if (bass >= BLOOM_KICK && this._lastBass < BLOOM_KICK && this._sinceBloom >= BLOOM_GAP_SECS) {
+            this._sinceBloom = 0;
+            this._bloomTarget = Math.min(1, (0.6 + 0.4 * bass) * this._look.reactivity);
+        }
+        this._lastBass = bass;
+        if (this._bloomTarget > 0 && s.bloom >= this._bloomTarget - 0.02)
+            this._bloomTarget = 0; // reached the top: start easing back
+        const rising = this._bloomTarget > s.bloom;
+        const tau = rising ? BLOOM_ATTACK_SECS : BLOOM_RELEASE_SECS;
+        const goal = rising ? this._bloomTarget : 0;
+        s.bloom += (goal - s.bloom) * (1 - Math.exp(-Math.max(dt, 0) / tau));
+    }
+
+    _syncVisibility() {
+        if (!this._layer)
+            return;
+        const panelVisible = Main.layoutManager.panelBox.visible && !Main.overview.visible;
+        const hasMusic = this._target.on || this._target.op > 0.003 || this._shown.op > 0.003;
+        this._layer.visible = panelVisible && hasMusic;
+        // Let the glow show through the bar only while music plays; otherwise the
+        // bar behaves exactly as before (including transparent-top-bar's rules).
+        if (this._layer.visible)
+            Main.panel.add_style_class_name(PANEL_CLASS);
+        else
+            Main.panel.remove_style_class_name(PANEL_CLASS);
+    }
+}

@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<schemalist>
+  <schema id="org.gnome.shell.extensions.aura-bar" path="/org/gnome/shell/extensions/aura-bar/">
+    <key name="enabled" type="b">
+      <default>true</default>
+      <summary>Show the glow while music plays</summary>
+    </key>
+    <key name="mode" type="s">
+      <choices><choice value="study"/><choice value="flow"/><choice value="vibe"/></choices>
+      <default>'flow'</default>
+      <summary>How lively the colours are</summary>
+    </key>
+    <key name="brightness" type="d">
+      <range min="0.3" max="1.0"/>
+      <default>1.0</default>
+      <summary>Brightness (1.0 = brightest that keeps bar text readable)</summary>
+    </key>
+    <key name="reactivity" type="d">
+      <range min="0.0" max="2.0"/>
+      <default>1.0</default>
+      <summary>How strongly the colours react to the beat (1.0 = the mode's normal)</summary>
+    </key>
+    <key name="ripples" type="b">
+      <default>true</default>
+      <summary>Ripple outward from the centre on each beat</summary>
+    </key>
+    <key name="bass-bloom" type="b">
+      <default>true</default>
+      <summary>On big kicks, briefly stretch and brighten the glow below the bar</summary>
+    </key>
+    <key name="glow-height" type="i">
+      <range min="0" max="48"/>
+      <default>20</default>
+      <summary>How far (pixels) the glow spills softly below the bar; 0 = off</summary>
+    </key>
+  </schema>
+</schemalist>
