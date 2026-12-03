@@ -6,6 +6,7 @@ mod color;
 mod engine;
 mod mpris;
 mod palette;
+mod replay;
 
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -14,10 +15,12 @@ use std::time::{Duration, Instant};
 
 use engine::{Engine, Frame, Inputs, Mode};
 
-const USAGE: &str = "usage: aura-helper [--mode study|flow|vibe] [--theme NAME] [--wallpaper URI] [--static] [--no-lift] [--preview]
+const USAGE: &str = "usage: aura-helper [--mode study|flow|vibe] [--theme NAME] [--wallpaper URI] [--static] [--no-lift] [--preview] [--replay]
   --mode     how lively the colours are (default: ~/.config/aura-bar/mode, else flow)
   --theme    album (default), aurora, sunset, ocean, mono, or wallpaper
   --wallpaper  image to take colours from with --theme wallpaper (file:// URI or path)
+  --replay   read music measurements as JSON lines on stdin instead of listening
+             to Spotify, and print the resulting frames (for demos and debugging)
   --static   no motion: album colours only (used when GNOME's animations are off)
   --no-lift  don't lift the colours when a song gets louder (chorus, drop)
   --preview  draw the bar in the terminal instead of printing JSON";
@@ -29,6 +32,7 @@ struct Args {
     theme: String,
     wallpaper: Option<String>,
     preview: bool,
+    replay: bool,
 }
 
 fn die(msg: &str) -> ! {
@@ -45,7 +49,7 @@ fn mode_from_config() -> Option<Mode> {
 }
 
 fn parse_args() -> Args {
-    let mut args = Args { mode: mode_from_config().unwrap_or(Mode::Flow), still: false, lift: true, theme: "album".into(), wallpaper: None, preview: false };
+    let mut args = Args { mode: mode_from_config().unwrap_or(Mode::Flow), still: false, lift: true, theme: "album".into(), wallpaper: None, preview: false, replay: false };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         match arg.as_str() {
@@ -55,6 +59,7 @@ fn parse_args() -> Args {
             "--theme" => args.theme = it.next().unwrap_or_else(|| die("--theme needs a name")),
             "--wallpaper" => args.wallpaper = Some(it.next().unwrap_or_else(|| die("--wallpaper needs a file"))),
             "--preview" => args.preview = true,
+            "--replay" => args.replay = true,
             "-h" | "--help" => {
                 println!("{USAGE}");
                 std::process::exit(0);
@@ -83,6 +88,16 @@ const ART_WAIT: Duration = Duration::from_millis(1500);
 
 fn main() {
     let args = parse_args();
+    if args.replay {
+        let mut engine = Engine::new(args.mode, args.still).with_lift(args.lift);
+        if let Some(p) = palette::theme(&args.theme) {
+            engine.set_palette(&p);
+        }
+        if let Err(e) = replay::run(&mut engine) {
+            die(&format!("replay: {e:#}"));
+        }
+        return;
+    }
     let playing = Arc::new(AtomicBool::new(false));
     let (mpris_tx, mpris_rx) = mpsc::channel();
     let (audio_tx, audio_rx) = mpsc::channel();

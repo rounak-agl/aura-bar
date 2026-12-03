@@ -95,6 +95,13 @@ Click the Aura Bar icon in the top bar:
 
 Terminal preview without GNOME: `~/.local/bin/aura-helper --preview`
 
+Replay scripted or recorded measurements through the colour engine (no Spotify
+needed; prints the frames the extension would receive):
+
+```bash
+echo '{"loud": 0.8, "onset": true, "bands": [1,0.4,0,0,0,0,0.3,0.2]}' | aura-helper --replay --mode vibe
+```
+
 ## Develop
 
 ```bash
