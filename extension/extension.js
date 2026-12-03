@@ -45,6 +45,18 @@ const BLOOM_GAP_SECS = 0.45;
 const BLOOM_KICK = 0.6;         // bass level (0..1) that counts as a big kick
 const BLOOM_ATTACK_SECS = 0.04;
 const BLOOM_RELEASE_SECS = 0.3;
+// Chorus lift (computed by the helper, changes over seconds): the glow below the
+// bar reaches this much further and gets a little more opaque at full lift.
+const LIFT_REACH = 0.5;
+const LIFT_ALPHA = 0.12;
+// Lyric shimmer: when the spotify-lyrics extension shows a new line, a soft comet
+// of light sweeps along the bar, left to right like reading. It's a base/peak mix
+// like everything else in the bar, so it can't flash.
+const LYRICS_ROLE = 'music-lyrics-indicator';
+const LYRICS_CLASS = 'MusicLyricsIndicator';
+const SHIMMER_SECS = 1.4;
+const SHIMMER_GAP_SECS = 0.8;   // ignore line changes closer together than this
+const LYRICS_SEARCH_SECS = 3;   // how often to look for the lyrics extension
 const MODES = [['study', 'Study', 'calm, slow'], ['flow', 'Flow', 'balanced'], ['vibe', 'Vibe', 'lively']];
 
 const DECLARATIONS = `
@@ -62,6 +74,8 @@ uniform float uPanelFrac;  // share of this layer's height that is the bar itsel
 uniform float uSpill;      // opacity of the glow below the bar (0 = off)
 uniform float uSpillFrac;  // share of this layer's height the resting glow uses
 uniform float uBloom;      // bass bloom, 0..1
+uniform float uLift;       // chorus lift, 0..1 (slow)
+uniform float uShimmer;    // age (s) of the latest lyric shimmer (9 = none)
 
 float hat(float pos, float j) { return max(0.0, 1.0 - abs(pos - j)); }
 float ring(float d, float age) { return exp(-pow((d - age * 1.8) / 0.10, 2.0)) * exp(-age / 0.45); }
@@ -87,7 +101,11 @@ float eq = uBandsLow.x * hat(pos, 0.0) + uBandsLow.y * hat(pos, 1.0) + uBandsLow
          + uBandsHigh.x * hat(pos, 4.0) + uBandsHigh.y * hat(pos, 5.0) + uBandsHigh.z * hat(pos, 6.0) + uBandsHigh.w * hat(pos, 7.0);
 float breath = uPulse * exp(-pow((x - 0.5) / 0.35, 2.0));
 float ripples = uRippleAmp * (ring(d, uRipple.x) + ring(d, uRipple.y));
-float react = clamp((eq + breath + ripples) * uReact, 0.0, 1.0);
+// Lyric shimmer: a comet whose bright head leads and whose tail trails behind.
+float sx = -0.1 + 1.2 * (uShimmer / ${SHIMMER_SECS.toFixed(2)});
+float width = x < sx ? 0.16 : 0.035;
+float shimmer = exp(-pow((x - sx) / width, 2.0)) * (1.0 - smoothstep(0.6, 1.0, uShimmer / ${SHIMMER_SECS.toFixed(2)}));
+float react = clamp((eq + breath + ripples) * uReact + 0.75 * shimmer, 0.0, 1.0);
 
 vec3 colour = mix(base, peak, react);
 if (y <= uPanelFrac) {
@@ -100,9 +118,10 @@ if (y <= uPanelFrac) {
     // Soft glow spilling below the bar. At rest only its colour moves; a bass
     // bloom stretches it further down (most in the middle) and brightens it.
     float b = uBloom * (0.35 + 0.65 * exp(-pow((x - 0.5) / 0.3, 2.0)));
-    float s = (y - uPanelFrac) / max(uSpillFrac * (1.0 + ${BLOOM_STRETCH.toFixed(2)} * b), 1e-4);
+    float s = (y - uPanelFrac) / max(uSpillFrac * (1.0 + ${LIFT_REACH.toFixed(2)} * uLift) * (1.0 + ${BLOOM_STRETCH.toFixed(2)} * b), 1e-4);
     float fade = max(1.0 - s, 0.0);
-    float a = uOpacity * mix(uSpill, ${BLOOM_ALPHA.toFixed(2)}, b) * fade * fade;
+    float rest = uSpill > 0.0 ? uSpill + ${LIFT_ALPHA.toFixed(2)} * uLift : 0.0;
+    float a = uOpacity * mix(rest, ${BLOOM_ALPHA.toFixed(2)}, b) * fade * fade;
     cogl_color_out = vec4(mix(colour, peak, 0.35 + 0.45 * b) * uBright * a, a);
 }
 `;
@@ -114,7 +133,7 @@ class AuraEffect extends Shell.GLSLEffect {
         this._base = [...Array(STOPS).keys()].map(i => this.get_uniform_location(`uB${i}`));
         this._peak = [...Array(STOPS).keys()].map(i => this.get_uniform_location(`uP${i}`));
         this._loc = {};
-        for (const name of ['uOpacity', 'uPulse', 'uBandsLow', 'uBandsHigh', 'uRipple', 'uRippleAmp', 'uReact', 'uBright', 'uPanelFrac', 'uSpill', 'uSpillFrac', 'uBloom'])
+        for (const name of ['uOpacity', 'uPulse', 'uBandsLow', 'uBandsHigh', 'uRipple', 'uRippleAmp', 'uReact', 'uBright', 'uPanelFrac', 'uSpill', 'uSpillFrac', 'uBloom', 'uLift', 'uShimmer'])
             this._loc[name] = this.get_uniform_location(name);
     }
 
@@ -140,6 +159,8 @@ class AuraEffect extends Shell.GLSLEffect {
         this.set_uniform_float(l.uSpill, 1, [look.spill]);
         this.set_uniform_float(l.uSpillFrac, 1, [look.spillFrac]);
         this.set_uniform_float(l.uBloom, 1, [look.bloomOn ? state.bloom : 0]);
+        this.set_uniform_float(l.uLift, 1, [state.lift]);
+        this.set_uniform_float(l.uShimmer, 1, [state.shimmer]);
         this.queue_repaint();
     }
 });
@@ -228,11 +249,17 @@ class AuraIndicator extends PanelMenu.Button {
         this._bloom = new PopupMenu.PopupSwitchMenuItem('Bass bloom', true);
         this._bloom.connect('toggled', (_item, on) => settings.set_boolean('bass-bloom', on));
         this.menu.addMenuItem(this._bloom);
+        this._lift = new PopupMenu.PopupSwitchMenuItem('Chorus lift', true);
+        this._lift.connect('toggled', (_item, on) => settings.set_boolean('chorus-lift', on));
+        this.menu.addMenuItem(this._lift);
+        this._shimmer = new PopupMenu.PopupSwitchMenuItem('Lyric shimmer', true);
+        this._shimmer.connect('toggled', (_item, on) => settings.set_boolean('lyric-shimmer', on));
+        this.menu.addMenuItem(this._shimmer);
 
         this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
         const reset = new PopupMenu.PopupMenuItem('Reset look to defaults');
         reset.connect('activate', () => {
-            for (const key of ['brightness', 'reactivity', 'glow-height', 'ripples', 'bass-bloom'])
+            for (const key of ['brightness', 'reactivity', 'glow-height', 'ripples', 'bass-bloom', 'chorus-lift', 'lyric-shimmer'])
                 settings.reset(key);
         });
         this.menu.addMenuItem(reset);
@@ -251,6 +278,8 @@ class AuraIndicator extends PanelMenu.Button {
         this._enabled.setToggleState(on);
         this._ripples.setToggleState(s.get_boolean('ripples'));
         this._bloom.setToggleState(s.get_boolean('bass-bloom'));
+        this._lift.setToggleState(s.get_boolean('chorus-lift'));
+        this._shimmer.setToggleState(s.get_boolean('lyric-shimmer'));
         const mode = s.get_string('mode');
         for (const [id, item] of this._modes)
             item.setOrnament(id === mode ? PopupMenu.Ornament.DOT : PopupMenu.Ornament.NO_DOT);
@@ -274,9 +303,67 @@ class AuraIndicator extends PanelMenu.Button {
     }
 });
 
+// Watches the spotify-lyrics extension's top-bar label and calls onLine() when
+// the shown lyric line changes. Read-only: it never changes that extension.
+class LyricWatcher {
+    constructor(onLine) {
+        this._onLine = onLine;
+        this._search();
+        this._searchId = GLib.timeout_add_seconds(GLib.PRIORITY_LOW, LYRICS_SEARCH_SECS, () => {
+            if (!this._label)
+                this._search();
+            return GLib.SOURCE_CONTINUE;
+        });
+    }
+
+    _findIndicator() {
+        const known = Main.panel.statusArea[LYRICS_ROLE];
+        if (known?._label instanceof St.Label)
+            return known;
+        // It may also have been placed in the left or centre box by its settings.
+        for (const box of [Main.panel._leftBox, Main.panel._centerBox, Main.panel._rightBox]) {
+            for (const child of box?.get_children() ?? []) {
+                for (const actor of [child, child.first_child]) {
+                    if (actor?.constructor?.name === LYRICS_CLASS && actor._label instanceof St.Label)
+                        return actor;
+                }
+            }
+        }
+        return null;
+    }
+
+    _search() {
+        const indicator = this._findIndicator();
+        if (!indicator)
+            return;
+        this._label = indicator._label;
+        this._lastText = this._label.text;
+        this._label.connectObject(
+            'notify::text', () => {
+                const text = this._label.text?.trim() ?? '';
+                if (text === this._lastText)
+                    return;
+                this._lastText = text;
+                if (text && text !== 'No music playing')
+                    this._onLine();
+            },
+            'destroy', () => {
+                this._label = null; // lyrics extension disabled/reloaded: look again later
+            }, this);
+    }
+
+    destroy() {
+        if (this._searchId)
+            GLib.source_remove(this._searchId);
+        this._searchId = 0;
+        this._label?.disconnectObject(this);
+        this._label = null;
+    }
+}
+
 function emptyState() {
     const black = () => [...Array(STOPS)].map(() => [0, 0, 0]);
-    return {on: false, op: 0, p: 0, ra: 0, bands: Array(BANDS).fill(0), rip: [NO_RIPPLE, NO_RIPPLE], bloom: 0, base: black(), peak: black()};
+    return {on: false, op: 0, p: 0, ra: 0, bands: Array(BANDS).fill(0), rip: [NO_RIPPLE, NO_RIPPLE], bloom: 0, lift: 0, shimmer: NO_RIPPLE, base: black(), peak: black()};
 }
 
 export default class AuraBarExtension extends Extension {
@@ -311,6 +398,7 @@ export default class AuraBarExtension extends Extension {
         this._settings.connectObject(
             'changed::enabled', () => this._syncEnabled(),
             'changed::mode', () => this._restartHelper(),
+            'changed::chorus-lift', () => this._restartHelper(),
             'changed', () => this._syncLook(), this);
 
         this._timeline = new Clutter.Timeline({actor: this._layer, duration: 1000, repeat_count: -1});
@@ -324,9 +412,13 @@ export default class AuraBarExtension extends Extension {
         this._syncLook();
         this._syncVisibility();
         this._syncEnabled();
+
+        this._lyrics = new LyricWatcher(() => this._onLyricLine());
     }
 
     disable() {
+        this._lyrics?.destroy();
+        this._lyrics = null;
         this._stopHelper();
         if (this._restartId) {
             GLib.source_remove(this._restartId);
@@ -372,7 +464,7 @@ export default class AuraBarExtension extends Extension {
         const bloomOn = s.get_boolean('bass-bloom');
         // The resting glow's reach, plus room for a bloom to stretch into.
         const reachPx = spillPx > 0 ? spillPx : (bloomOn ? BLOOM_ONLY_PX * scale : 0);
-        const layerH = panelH + reachPx * (bloomOn ? 1 + BLOOM_STRETCH : 1);
+        const layerH = panelH + reachPx * (1 + LIFT_REACH) * (bloomOn ? 1 + BLOOM_STRETCH : 1);
         this._layer.height = layerH;
         this._look = {
             brightness: s.get_double('brightness'),
@@ -414,6 +506,8 @@ export default class AuraBarExtension extends Extension {
             return;
         }
         const argv = [HELPER, '--mode', this._settings.get_string('mode')];
+        if (!this._settings.get_boolean('chorus-lift'))
+            argv.push('--no-lift');
         if (!this._interface.get_boolean('enable-animations'))
             argv.push('--static');
 
@@ -503,6 +597,8 @@ export default class AuraBarExtension extends Extension {
         const s = this._shown, t = this._target;
         s.op = glide(s.op, t.op);
         s.p = glide(s.p, t.p);
+        s.lift = glide(s.lift, t.lift ?? 0);
+        s.shimmer = Math.min(s.shimmer + dt, NO_RIPPLE);
         s.ra = t.ra;
         const fast = 1 - Math.exp(-Math.max(dt, 0) / SMOOTH_BANDS_SECS);
         for (let b = 0; b < BANDS; b++)
@@ -526,6 +622,16 @@ export default class AuraBarExtension extends Extension {
 
     // A bloom starts when the bass jumps past BLOOM_KICK, never sooner than
     // BLOOM_GAP_SECS after the previous one; it rises fast and eases back.
+    _onLyricLine() {
+        const s = this._shown;
+        if (!s || !this._target.on || !this._settings.get_boolean('lyric-shimmer'))
+            return;
+        if (s.shimmer < SHIMMER_GAP_SECS)
+            return;
+        s.shimmer = 0;
+        this._ensureAnimating();
+    }
+
     _stepBloom(dt, bass) {
         const s = this._shown;
         this._sinceBloom += dt;

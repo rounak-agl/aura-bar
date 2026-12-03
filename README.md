@@ -9,6 +9,12 @@ from the album art of whatever Spotify is playing, and moves with the music:
 - **Bass bloom** – big kicks briefly stretch the glow below the bar.
 - **Glow below the bar** – a soft spill of colour under the bar, so even a
   thin bar has presence.
+- **Chorus lift** – when a song moves into a louder section (chorus, drop),
+  colours get richer, effects stronger and the glow deeper, then ease back.
+- **Lyric shimmer** – with the [spotify-lyrics] extension installed, each new
+  lyric line sends a soft comet of light along the bar, left to right.
+
+[spotify-lyrics]: https://extensions.gnome.org/
 
 It is designed to sit in your peripheral vision while you work or study,
 and to stay out of the way of other extensions: it draws on its own layer
@@ -44,7 +50,7 @@ Spotify ──audio──▶ pw-record ──▶ aura-helper (Rust) ──JSON f
 - `extension/` – the GNOME Shell extension: the shader layer, the top-bar
   menu and the settings schema.
 - `dev/` – a headless nested GNOME Shell test that takes screenshots,
-  with a fake helper that plays synthetic beats.
+  with a fake helper that plays synthetic beats and a fake lyrics extension.
 
 ## Requirements
 
@@ -80,6 +86,8 @@ Click the Aura Bar icon in the top bar:
 | Glow below bar | 0–48 px soft spill under the bar |
 | Beat ripples | ripple from the centre on each beat |
 | Bass bloom | stretch the glow on big kicks |
+| Chorus lift | richer colours in louder sections |
+| Lyric shimmer | shimmer on each new lyric line (needs spotify-lyrics) |
 
 Terminal preview without GNOME: `~/.local/bin/aura-helper --preview`
 

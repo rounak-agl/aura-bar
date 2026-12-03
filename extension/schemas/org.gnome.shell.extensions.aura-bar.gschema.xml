@@ -28,6 +28,14 @@
       <default>true</default>
       <summary>On big kicks, briefly stretch and brighten the glow below the bar</summary>
     </key>
+    <key name="chorus-lift" type="b">
+      <default>true</default>
+      <summary>Richer colours and stronger effects when a song gets louder (chorus, drop)</summary>
+    </key>
+    <key name="lyric-shimmer" type="b">
+      <default>true</default>
+      <summary>Sweep a shimmer along the bar when the spotify-lyrics extension shows a new line</summary>
+    </key>
     <key name="glow-height" type="i">
       <range min="0" max="48"/>
       <default>20</default>

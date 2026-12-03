@@ -6,6 +6,8 @@
 //! - a mirrored "equaliser": bass glows in the centre, treble towards the edges
 //! - a ripple that spreads from the centre to the edges on each beat
 //! - a soft centre breath on each beat
+//! - a "chorus lift": when a song moves into a louder section (chorus, drop),
+//!   colours get richer and every effect a bit stronger, easing back afterwards
 //!
 //! The safety idea: every pixel is a mix between a `base` colour and a `peak`
 //! colour. The engine guarantees base and peak are close enough in luminance that
@@ -64,6 +66,8 @@ struct Params {
     ripple: f32,
     /// Shortest gap between two beat pulses, in seconds.
     min_pulse_gap: f32,
+    /// How much a chorus lifts everything (0 = not at all, 1 = fully).
+    lift: f32,
     opacity: (f32, f32),
 }
 
@@ -73,17 +77,17 @@ impl Params {
             Mode::Study => Params {
                 base_l: 0.40, max_c: 0.09, arousal_dl: 0.02, arousal_dc: 0.015,
                 peak_dl: 0.04, peak_dc: 0.02, peak_dh: 12.0,
-                react: 0.45, ripple: 0.35, min_pulse_gap: 1.0, opacity: (0.70, 0.88),
+                react: 0.45, ripple: 0.35, min_pulse_gap: 1.0, lift: 0.5, opacity: (0.70, 0.88),
             },
             Mode::Flow => Params {
                 base_l: 0.43, max_c: 0.13, arousal_dl: 0.025, arousal_dc: 0.025,
                 peak_dl: 0.075, peak_dc: 0.035, peak_dh: 25.0,
-                react: 0.85, ripple: 0.75, min_pulse_gap: 0.4, opacity: (0.82, 0.97),
+                react: 0.85, ripple: 0.75, min_pulse_gap: 0.4, lift: 0.85, opacity: (0.82, 0.97),
             },
             Mode::Vibe => Params {
                 base_l: 0.45, max_c: 0.16, arousal_dl: 0.03, arousal_dc: 0.03,
                 peak_dl: 0.10, peak_dc: 0.045, peak_dh: 35.0,
-                react: 1.0, ripple: 1.0, min_pulse_gap: 0.25, opacity: (0.90, 1.0),
+                react: 1.0, ripple: 1.0, min_pulse_gap: 0.25, lift: 1.0, opacity: (0.90, 1.0),
             },
         }
     }
@@ -116,6 +120,9 @@ pub struct Frame {
     pub rip: [f32; 2],
     /// Ripple strength for this mode.
     pub ra: f32,
+    /// Chorus lift, 0..=1. Changes slowly (seconds), so the extension can use it
+    /// to deepen the glow below the bar without anything flashing.
+    pub lift: f32,
     /// 5 gradient stops, left to right, as sRGB 0..=1 ...
     pub base: [[f32; 3]; 5],
     /// ... and the same stops at full reaction.
@@ -161,6 +168,7 @@ impl Frame {
         self.op = r(self.op);
         self.p = r(self.p);
         self.ra = r(self.ra);
+        self.lift = r(self.lift);
         self.bands = self.bands.map(r);
         self.rip = self.rip.map(|a| (a * 100.0).round() / 100.0);
         for c in self.base.iter_mut().chain(self.peak.iter_mut()) {
@@ -196,6 +204,11 @@ pub struct Engine {
     since_pulse: f32,
     ripples: [f32; 2],
     since_section: f32,
+    lift_on: bool,
+    lift: f32,
+    /// Seconds of uninterrupted music; the lift waits until the long-term
+    /// loudness average has had time to learn what "normal" is for this song.
+    playing_secs: f32,
 }
 
 impl Engine {
@@ -222,7 +235,16 @@ impl Engine {
             since_pulse: 10.0,
             ripples: [NO_RIPPLE; 2],
             since_section: 0.0,
+            lift_on: true,
+            lift: 0.0,
+            playing_secs: 0.0,
         }
+    }
+
+    /// Turn the chorus lift on or off (on by default).
+    pub fn with_lift(mut self, on: bool) -> Engine {
+        self.lift_on = on;
+        self
     }
 
     pub fn set_palette(&mut self, colours: &[Oklch]) {
@@ -264,7 +286,7 @@ impl Engine {
 
         // 2. Equaliser bands: snap up fast (40 ms) so hits feel immediate, fall back over ~0.2 s.
         for (shown, raw) in self.bands.iter_mut().zip(i.bands) {
-            let target = if moving { raw * self.prm.react } else { 0.0 };
+            let target = if moving { raw * self.prm.react * (1.0 + 0.35 * self.lift) } else { 0.0 };
             let tau = if target > *shown { 0.04 } else { 0.22 };
             *shown = ema(*shown, target, dt, tau);
         }
@@ -272,7 +294,10 @@ impl Engine {
         // 3. Big changes in loudness (verse -> chorus) rotate which colour sits where.
         self.since_section += dt;
         self.loud_short = ema(self.loud_short, loud, dt, 2.0);
-        self.loud_long = ema(self.loud_long, loud, dt, 15.0);
+        // While a song warms up, learn its normal loudness quickly; then average slowly.
+        self.playing_secs = if active { self.playing_secs + dt } else { 0.0 };
+        let long_tau = if self.playing_secs < 12.0 { 2.0 } else { 15.0 };
+        self.loud_long = ema(self.loud_long, loud, dt, long_tau);
         if moving && self.loud_long > 0.1 && self.since_section > 8.0 {
             let ratio = self.loud_short / self.loud_long;
             if !(0.7..=1.35).contains(&ratio) {
@@ -280,6 +305,17 @@ impl Engine {
                 self.since_section = 0.0;
             }
         }
+
+        // Chorus lift: the last ~2 s are clearly louder than the last ~15 s.
+        // Rises over ~1 s, lingers ~3 s after the section ends, so it never flickers.
+        let lift_target = if moving && self.lift_on && self.loud_long > 0.1 && self.playing_secs > 12.0 {
+            ((self.loud_short / self.loud_long - 1.08) / 0.25).clamp(0.0, 1.0) * self.prm.lift
+        } else {
+            0.0
+        };
+        let tau = if lift_target > self.lift { 1.0 } else { 3.0 };
+        self.lift = ema(self.lift, lift_target, dt, tau);
+        let boost = 1.0 + 0.35 * self.lift;
 
         // 4. Beats: a centre breath (fast in, slow out) plus a ripple, rate-limited by mode.
         self.since_pulse += dt;
@@ -310,11 +346,12 @@ impl Engine {
 
         Frame {
             on: i.playing,
-            op: self.level * (self.prm.opacity.0 + (self.prm.opacity.1 - self.prm.opacity.0) * self.loud_slow),
+            op: (self.level * (self.prm.opacity.0 + (self.prm.opacity.1 - self.prm.opacity.0) * self.loud_slow + 0.06 * self.lift)).min(1.0),
             p: if self.still { 0.0 } else { self.pulse },
             bands: self.bands,
             rip: self.ripples,
-            ra: if self.still { 0.0 } else { self.prm.ripple },
+            ra: if self.still { 0.0 } else { (self.prm.ripple * boost).min(1.0) },
+            lift: self.lift,
             base: stops.map(|s| s.to_srgb()),
             peak: peaks.map(|s| s.to_srgb()),
         }
@@ -327,8 +364,8 @@ impl Engine {
         let p = &self.prm;
         let a2 = 2.0 * self.arousal - 1.0; // -1 calm .. +1 energetic
         let depth = [0.025, -0.03, 0.01][k % 3];
-        let l = p.base_l + depth + p.arousal_dl * a2 + 0.015 * self.valence + 0.01 * (2.0 * self.bright - 1.0);
-        let c = art.c.clamp(0.05, p.max_c) + p.arousal_dc * a2;
+        let l = p.base_l + depth + p.arousal_dl * a2 + 0.015 * self.valence + 0.01 * (2.0 * self.bright - 1.0) + 0.02 * self.lift;
+        let c = art.c.clamp(0.05, p.max_c) + p.arousal_dc * a2 + 0.035 * self.lift;
         let h = nudge_hue(art.h, 10.0 * self.valence);
         safe(Oklch { l, c, h }).to_lab()
     }
@@ -445,6 +482,57 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A quiet verse for `verse` seconds, then a loud chorus: loudness jumps 0.3 -> 1.0.
+    fn verse_then_chorus(verse: f32) -> impl FnMut(usize) -> Inputs {
+        move |n| {
+            let chorus = n as f32 * DT >= verse;
+            Inputs { loud: if chorus { 1.0 } else { 0.3 }, ..hammering(n) }
+        }
+    }
+
+    #[test]
+    fn chorus_lifts_then_settles() {
+        let mut e = Engine::new(Mode::Flow, false);
+        let verse = run(&mut e, 20.0, |n| Inputs { loud: 0.3, ..hammering(n) });
+        assert!(verse.last().unwrap().lift < 0.05, "steady verse should not lift");
+        let chorus = run(&mut e, 4.0, |n| Inputs { loud: 1.0, ..hammering(n) });
+        let top = chorus.iter().map(|f| f.lift).fold(0.0, f32::max);
+        assert!(top > 0.5, "chorus lift only reached {top}");
+        // Once the louder level becomes the new normal, the lift eases away.
+        let later = run(&mut e, 40.0, |n| Inputs { loud: 1.0, ..hammering(n) });
+        assert!(later.last().unwrap().lift < 0.1, "lift stuck at {}", later.last().unwrap().lift);
+        // It changes slowly: never more than ~0.1 between two frames.
+        for w in chorus.windows(2) {
+            assert!((w[1].lift - w[0].lift).abs() < 0.1);
+        }
+    }
+
+    #[test]
+    fn lifted_chorus_stays_safe() {
+        for mode in MODES {
+            let mut e = Engine::new(mode, false);
+            e.set_palette(&vivid_palette());
+            let frames = run(&mut e, 30.0, verse_then_chorus(20.0));
+            assert!(frames.iter().any(|f| f.lift > 0.3), "{mode:?}: never lifted");
+            for f in &frames {
+                for (b, p) in f.base.iter().zip(&f.peak) {
+                    let gap = (luminance(*p) - luminance(*b)).abs();
+                    assert!(gap < 0.08, "{mode:?}: lifted base/peak gap {gap}");
+                    for c in [b, p] {
+                        let contrast = 1.05 / (luminance(*c) + 0.05);
+                        assert!(contrast >= 4.5, "{mode:?}: lifted contrast {contrast:.2}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn lift_can_be_switched_off() {
+        let mut e = Engine::new(Mode::Vibe, false).with_lift(false);
+        assert!(run(&mut e, 30.0, verse_then_chorus(20.0)).iter().all(|f| f.lift == 0.0));
     }
 
     #[test]

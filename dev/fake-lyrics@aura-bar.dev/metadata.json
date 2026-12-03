@@ -1,0 +1,6 @@
+{
+  "uuid": "fake-lyrics@aura-bar.dev",
+  "name": "Fake lyrics (Aura Bar tests)",
+  "description": "Test double for the spotify-lyrics extension: shows a new line every 2 s. Only loaded by dev/nested-test.sh.",
+  "shell-version": ["46"]
+}

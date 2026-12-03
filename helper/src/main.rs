@@ -14,14 +14,16 @@ use std::time::{Duration, Instant};
 
 use engine::{Engine, Frame, Inputs, Mode};
 
-const USAGE: &str = "usage: aura-helper [--mode study|flow|vibe] [--static] [--preview]
+const USAGE: &str = "usage: aura-helper [--mode study|flow|vibe] [--static] [--no-lift] [--preview]
   --mode     how lively the colours are (default: ~/.config/aura-bar/mode, else flow)
   --static   no motion: album colours only (used when GNOME's animations are off)
+  --no-lift  don't lift the colours when a song gets louder (chorus, drop)
   --preview  draw the bar in the terminal instead of printing JSON";
 
 struct Args {
     mode: Mode,
     still: bool,
+    lift: bool,
     preview: bool,
 }
 
@@ -39,12 +41,13 @@ fn mode_from_config() -> Option<Mode> {
 }
 
 fn parse_args() -> Args {
-    let mut args = Args { mode: mode_from_config().unwrap_or(Mode::Flow), still: false, preview: false };
+    let mut args = Args { mode: mode_from_config().unwrap_or(Mode::Flow), still: false, lift: true, preview: false };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--mode" => args.mode = it.next().as_deref().and_then(Mode::parse).unwrap_or_else(|| die("--mode needs study, flow or vibe")),
             "--static" => args.still = true,
+            "--no-lift" => args.lift = false,
             "--preview" => args.preview = true,
             "-h" | "--help" => {
                 println!("{USAGE}");
@@ -64,7 +67,7 @@ fn main() {
     mpris::spawn(mpris_tx);
     audio::spawn(audio_tx, Arc::clone(&playing));
 
-    let mut engine = Engine::new(args.mode, args.still);
+    let mut engine = Engine::new(args.mode, args.still).with_lift(args.lift);
     let mut inputs = Inputs::default();
     let mut title = String::new();
     let mut last_tick = Instant::now();
@@ -142,7 +145,7 @@ fn draw_preview(out: &mut impl Write, frame: &Frame, title: &str) -> io::Result<
         line += &format!("\x1b[48;2;{};{};{}m ", px[0], px[1], px[2]);
     }
     let short: String = title.chars().take(30).collect();
-    line += &format!("\x1b[0m op {:.2} beat {:.2}  {short:<30}", frame.op, frame.p);
+    line += &format!("\x1b[0m op {:.2} beat {:.2} lift {:.2}  {short:<30}", frame.op, frame.p, frame.lift);
     out.write_all(line.as_bytes())?;
     out.flush()
 }

@@ -12,7 +12,8 @@ while True:
     bands = [max(0.0, 0.85 * math.sin(t * (2.0 + b * 0.7) + b)) ** 1.5 for b in range(8)]
     bands[0] = 0.85 * math.exp(-beat_age / 0.15)  # kick on every beat
     frame = {"on": True, "op": 0.9, "p": math.exp(-beat_age / 0.35), "bands": bands,
-             "rip": [beat_age, beat_age + 0.5], "ra": 0.75, "base": base, "peak": peak}
+             "rip": [beat_age, beat_age + 0.5], "ra": 0.75,
+             "lift": 0.5 + 0.5 * math.sin(t / 3), "base": base, "peak": peak}
     sys.stdout.write(json.dumps(frame) + "\n")
     sys.stdout.flush()
     time.sleep(1 / 30)
