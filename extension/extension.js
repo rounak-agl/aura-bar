@@ -692,7 +692,19 @@ export default class AuraBarExtension extends Extension {
     _stopHelper() {
         this._cancellable?.cancel();
         this._cancellable = null;
-        this._proc?.force_exit();
+        if (this._proc) {
+            // Kill it, then wait for it so the system can clean it up (otherwise
+            // every restart would leave a dead "zombie" process behind).
+            const proc = this._proc;
+            proc.force_exit();
+            proc.wait_async(null, (p, res) => {
+                try {
+                    p.wait_finish(res);
+                } catch (e) {
+                    // already gone
+                }
+            });
+        }
         this._proc = null;
         this._stdout = null;
     }
