@@ -13,6 +13,11 @@ from the album art of whatever Spotify is playing, and moves with the music:
   colours get richer, effects stronger and the glow deeper, then ease back.
 - **Lyric shimmer** – with the [spotify-lyrics] extension installed, each new
   lyric line sends a soft comet of light along the bar, left to right.
+- **Song-change sweep** – a new track's colours wipe in across the bar.
+- **Colour themes** – album art, your wallpaper, or Aurora, Sunset, Ocean, Mono.
+- **Focus timer** – a Pomodoro timer: with no music the bar fills with colour
+  as the session goes by; with music, progress runs along its bottom edge.
+  A notification and a warm break colour when it's time to rest.
 
 [spotify-lyrics]: https://extensions.gnome.org/
 
@@ -80,14 +85,13 @@ Click the Aura Bar icon in the top bar:
 | Control | What it does |
 |---|---|
 | On / off | Off stops listening completely (no CPU use) |
-| Mode | **Study** calm and slow · **Flow** balanced · **Vibe** lively |
+| Mode ▸ | **Study** calm and slow · **Flow** balanced · **Vibe** lively |
+| Colours ▸ | Album art · Wallpaper · Aurora · Sunset · Ocean · Mono |
+| Focus timer ▸ | start/stop, focus length (5–90 min), break length (1–30 min) |
 | Brightness | 30–100 % (100 % is the brightest that keeps text readable) |
 | Beat reaction | 0–200 % strength of the equaliser and ripples |
 | Glow below bar | 0–48 px soft spill under the bar |
-| Beat ripples | ripple from the centre on each beat |
-| Bass bloom | stretch the glow on big kicks |
-| Chorus lift | richer colours in louder sections |
-| Lyric shimmer | shimmer on each new lyric line (needs spotify-lyrics) |
+| Effects ▸ | Beat ripples · Bass bloom · Chorus lift · Lyric shimmer (needs spotify-lyrics) |
 
 Terminal preview without GNOME: `~/.local/bin/aura-helper --preview`
 

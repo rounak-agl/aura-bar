@@ -120,6 +120,9 @@ pub struct Frame {
     pub rip: [f32; 2],
     /// Ripple strength for this mode.
     pub ra: f32,
+    /// Song counter: goes up by one on every track change, so the extension can
+    /// sweep the new colours in. The colours below jump straight to the new song's.
+    pub song: u32,
     /// Chorus lift, 0..=1. Changes slowly (seconds), so the extension can use it
     /// to deepen the glow below the bar without anything flashing.
     pub lift: f32,
@@ -209,6 +212,7 @@ pub struct Engine {
     /// Seconds of uninterrupted music; the lift waits until the long-term
     /// loudness average has had time to learn what "normal" is for this song.
     playing_secs: f32,
+    song: u32,
 }
 
 impl Engine {
@@ -238,6 +242,7 @@ impl Engine {
             lift_on: true,
             lift: 0.0,
             playing_secs: 0.0,
+            song: 0,
         }
     }
 
@@ -252,6 +257,20 @@ impl Engine {
             *slot = *c;
         }
         self.rotation = 0;
+    }
+
+    /// A new track started. With new colours (album art) they replace the palette;
+    /// without (a fixed theme, or the same album) the colours rotate instead, so the
+    /// song change is still visible. Either way the colours switch at once instead of
+    /// gliding: the extension sweeps them in across the bar.
+    pub fn new_song(&mut self, colours: Option<&[Oklch]>) {
+        match colours {
+            Some(c) => self.set_palette(c),
+            None => self.rotation = (self.rotation + 1) % 3,
+        }
+        self.current = None;
+        self.song = self.song.wrapping_add(1);
+        self.since_section = 0.0;
     }
 
     pub fn tick(&mut self, dt: f32, i: &Inputs) -> Frame {
@@ -352,6 +371,7 @@ impl Engine {
             rip: self.ripples,
             ra: if self.still { 0.0 } else { (self.prm.ripple * boost).min(1.0) },
             lift: self.lift,
+            song: self.song,
             base: stops.map(|s| s.to_srgb()),
             peak: peaks.map(|s| s.to_srgb()),
         }
@@ -533,6 +553,42 @@ mod tests {
     fn lift_can_be_switched_off() {
         let mut e = Engine::new(Mode::Vibe, false).with_lift(false);
         assert!(run(&mut e, 30.0, verse_then_chorus(20.0)).iter().all(|f| f.lift == 0.0));
+    }
+
+    #[test]
+    fn new_song_switches_colours_at_once() {
+        let mut e = Engine::new(Mode::Flow, false);
+        let playing = |_| Inputs { playing: true, loud: 0.5, ..Default::default() };
+        let before = run(&mut e, 5.0, playing).pop().unwrap();
+        e.new_song(None);
+        let after = e.tick(DT, &playing(0));
+        assert_eq!(after.song, before.song + 1);
+        let settled = run(&mut e, 5.0, playing).pop().unwrap();
+        // The very first frame already shows the new song's colours (no slow glide).
+        for (a, b) in after.base.iter().zip(&settled.base) {
+            for k in 0..3 {
+                assert!((a[k] - b[k]).abs() < 0.03, "{a:?} vs settled {b:?}");
+            }
+        }
+        assert_ne!(before.base, after.base, "rotation should change the colours");
+    }
+
+    #[test]
+    fn every_theme_is_safe() {
+        for (name, theme) in crate::palette::THEMES {
+            for mode in MODES {
+                let mut e = Engine::new(mode, false);
+                e.set_palette(&theme);
+                for f in run(&mut e, 30.0, verse_then_chorus(20.0)) {
+                    for (b, p) in f.base.iter().zip(&f.peak) {
+                        let gap = (luminance(*p) - luminance(*b)).abs();
+                        assert!(gap < 0.08, "{name}/{mode:?}: gap {gap}");
+                        let contrast = 1.05 / (luminance(*p).max(luminance(*b)) + 0.05);
+                        assert!(contrast >= 4.5, "{name}/{mode:?}: contrast {contrast:.2}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]

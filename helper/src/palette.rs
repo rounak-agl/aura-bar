@@ -16,6 +16,30 @@ pub const DEFAULT: [Oklch; 3] = [
     Oklch { l: 0.30, c: 0.05, h: 225.0 },
 ];
 
+/// Built-in colour themes, for when you'd rather not follow the album art.
+/// Only hue and chroma matter: the engine sets lightness and applies every safety cap.
+pub const THEMES: [(&str, [Oklch; 3]); 4] = [
+    ("aurora", [Oklch { l: 0.5, c: 0.15, h: 160.0 }, Oklch { l: 0.5, c: 0.12, h: 195.0 }, Oklch { l: 0.5, c: 0.13, h: 295.0 }]),
+    ("sunset", [Oklch { l: 0.5, c: 0.15, h: 62.0 }, Oklch { l: 0.5, c: 0.14, h: 325.0 }, Oklch { l: 0.5, c: 0.13, h: 285.0 }]),
+    ("ocean", [Oklch { l: 0.5, c: 0.13, h: 230.0 }, Oklch { l: 0.5, c: 0.12, h: 200.0 }, Oklch { l: 0.5, c: 0.12, h: 262.0 }]),
+    ("mono", [Oklch { l: 0.5, c: 0.05, h: 250.0 }, Oklch { l: 0.5, c: 0.05, h: 240.0 }, Oklch { l: 0.5, c: 0.05, h: 262.0 }]),
+];
+
+pub fn theme(name: &str) -> Option<[Oklch; 3]> {
+    THEMES.iter().find(|(n, _)| *n == name).map(|(_, p)| *p)
+}
+
+/// Palette from an image file or URL; DEFAULT (with a message) if it can't be read.
+pub fn from_url_or_default(url: &str) -> [Oklch; 3] {
+    match from_url(url) {
+        Ok(p) => std::array::from_fn(|i| p.get(i).copied().unwrap_or(DEFAULT[i])),
+        Err(e) => {
+            eprintln!("aura-helper: can't read colours from {url}: {e:#}");
+            DEFAULT
+        }
+    }
+}
+
 pub fn from_url(url: &str) -> anyhow::Result<Vec<Oklch>> {
     let bytes = fetch(url)?;
     let img = image::load_from_memory(&bytes).context("decoding album art")?.thumbnail(48, 48).to_rgb8();
@@ -26,13 +50,33 @@ pub fn from_url(url: &str) -> anyhow::Result<Vec<Oklch>> {
 fn fetch(url: &str) -> anyhow::Result<Vec<u8>> {
     let url = url.replace("https://open.spotify.com/image/", "https://i.scdn.co/image/");
     if let Some(path) = url.strip_prefix("file://") {
-        return Ok(std::fs::read(path)?);
+        return Ok(std::fs::read(percent_decode(path))?);
     }
     ensure!(url.starts_with("https://"), "unsupported art url {url}");
     let resp = ureq::get(&url).timeout(Duration::from_secs(6)).call()?;
     let mut buf = Vec::new();
     resp.into_reader().take(8 << 20).read_to_end(&mut buf)?; // cap at 8 MB
     Ok(buf)
+}
+
+/// file:// URIs escape spaces and other characters as %XX.
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%'
+            && i + 2 < b.len()
+            && let Some(v) = std::str::from_utf8(&b[i + 1..i + 3]).ok().and_then(|h| u8::from_str_radix(h, 16).ok())
+        {
+            out.push(v);
+            i += 3;
+            continue;
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// k-means clustering in OKLab, then pick the 3 most characterful, distinct clusters.
@@ -124,6 +168,21 @@ pub fn pick(pixels: &[Oklab]) -> Vec<Oklch> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_uris_are_decoded() {
+        assert_eq!(percent_decode("/home/me/My%20Pictures/sky%C3%A9.jpg"), "/home/me/My Pictures/skyé.jpg");
+        assert_eq!(percent_decode("/odd%2"), "/odd%2");
+    }
+
+    #[test]
+    fn themes_have_three_distinct_hues() {
+        for (name, p) in THEMES {
+            assert!(theme(name).is_some());
+            assert!((p[0].h - p[1].h).abs() > 5.0 && (p[1].h - p[2].h).abs() > 5.0, "{name}");
+        }
+        assert!(theme("nope").is_none());
+    }
 
     #[test]
     fn picks_the_colourful_cluster_over_black_background() {

@@ -14,8 +14,10 @@ use std::time::{Duration, Instant};
 
 use engine::{Engine, Frame, Inputs, Mode};
 
-const USAGE: &str = "usage: aura-helper [--mode study|flow|vibe] [--static] [--no-lift] [--preview]
+const USAGE: &str = "usage: aura-helper [--mode study|flow|vibe] [--theme NAME] [--wallpaper URI] [--static] [--no-lift] [--preview]
   --mode     how lively the colours are (default: ~/.config/aura-bar/mode, else flow)
+  --theme    album (default), aurora, sunset, ocean, mono, or wallpaper
+  --wallpaper  image to take colours from with --theme wallpaper (file:// URI or path)
   --static   no motion: album colours only (used when GNOME's animations are off)
   --no-lift  don't lift the colours when a song gets louder (chorus, drop)
   --preview  draw the bar in the terminal instead of printing JSON";
@@ -24,6 +26,8 @@ struct Args {
     mode: Mode,
     still: bool,
     lift: bool,
+    theme: String,
+    wallpaper: Option<String>,
     preview: bool,
 }
 
@@ -41,13 +45,15 @@ fn mode_from_config() -> Option<Mode> {
 }
 
 fn parse_args() -> Args {
-    let mut args = Args { mode: mode_from_config().unwrap_or(Mode::Flow), still: false, lift: true, preview: false };
+    let mut args = Args { mode: mode_from_config().unwrap_or(Mode::Flow), still: false, lift: true, theme: "album".into(), wallpaper: None, preview: false };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--mode" => args.mode = it.next().as_deref().and_then(Mode::parse).unwrap_or_else(|| die("--mode needs study, flow or vibe")),
             "--static" => args.still = true,
             "--no-lift" => args.lift = false,
+            "--theme" => args.theme = it.next().unwrap_or_else(|| die("--theme needs a name")),
+            "--wallpaper" => args.wallpaper = Some(it.next().unwrap_or_else(|| die("--wallpaper needs a file"))),
             "--preview" => args.preview = true,
             "-h" | "--help" => {
                 println!("{USAGE}");
@@ -56,8 +62,24 @@ fn parse_args() -> Args {
             other => die(&format!("unknown argument {other}")),
         }
     }
+    let known = args.theme == "album" || args.theme == "wallpaper" || palette::theme(&args.theme).is_some();
+    if !known {
+        die(&format!("unknown theme {}", args.theme));
+    }
     args
 }
+
+/// Where the colours come from.
+enum Source {
+    /// Follow the album art of the current track.
+    Album,
+    /// One fixed palette (a theme or the wallpaper); song changes rotate it.
+    Fixed,
+}
+
+/// Album art usually arrives a moment after the new title. If it doesn't come
+/// (same album, no art) within this time, rotate the colours instead.
+const ART_WAIT: Duration = Duration::from_millis(1500);
 
 fn main() {
     let args = parse_args();
@@ -68,6 +90,20 @@ fn main() {
     audio::spawn(audio_tx, Arc::clone(&playing));
 
     let mut engine = Engine::new(args.mode, args.still).with_lift(args.lift);
+    let source = match args.theme.as_str() {
+        "album" => Source::Album,
+        "wallpaper" => {
+            let uri = args.wallpaper.as_deref().unwrap_or_else(|| die("--theme wallpaper needs --wallpaper"));
+            let uri = if uri.starts_with('/') { format!("file://{uri}") } else { uri.to_string() };
+            engine.set_palette(&palette::from_url_or_default(&uri));
+            Source::Fixed
+        }
+        name => {
+            engine.set_palette(&palette::theme(name).unwrap_or(palette::DEFAULT));
+            Source::Fixed
+        }
+    };
+    let mut song_started: Option<Instant> = None; // new title seen, waiting for its art
     let mut inputs = Inputs::default();
     let mut title = String::new();
     let mut last_tick = Instant::now();
@@ -82,10 +118,31 @@ fn main() {
                 mpris::Event::Status { playing: p, title: t } => {
                     inputs.playing = p;
                     playing.store(p, Ordering::Relaxed);
-                    title = t;
+                    // A different, non-empty title after a known one = a new song.
+                    if !t.is_empty() && t != title {
+                        if !title.is_empty() {
+                            match source {
+                                Source::Album => song_started = Some(now),
+                                Source::Fixed => engine.new_song(None),
+                            }
+                        }
+                        title = t;
+                    }
                 }
-                mpris::Event::Palette(colours) => engine.set_palette(&colours),
+                mpris::Event::Palette(colours) => {
+                    if let Source::Album = source {
+                        if song_started.take().is_some() {
+                            engine.new_song(Some(&colours));
+                        } else {
+                            engine.set_palette(&colours); // first track, or art changed mid-song
+                        }
+                    }
+                }
             }
+        }
+        if song_started.is_some_and(|t| now - t > ART_WAIT) {
+            song_started = None;
+            engine.new_song(None);
         }
         // ~3 audio frames arrive per tick: keep the latest values, but don't miss an onset.
         inputs.onset = false;
