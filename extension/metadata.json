@@ -1,10 +1,10 @@
 {
-  "uuid": "aura-bar@runtime-terror",
+  "uuid": "aura-bar@rounak-agl.github.io",
   "name": "Aura Bar",
   "description": "A music-reactive colour glow behind the top bar. Colours come from the album art of what Spotify is playing; an equaliser, beat ripples and a soft glow below the bar follow the music. Control it from its top-bar menu. Needs the aura-helper program in ~/.local/bin.",
   "shell-version": [
     "46"
   ],
-  "version": 2,
-  "settings-schema": "org.gnome.shell.extensions.aura-bar"
+  "settings-schema": "org.gnome.shell.extensions.aura-bar",
+  "url": "https://github.com/rounak-agl/aura-bar"
 }

@@ -14,7 +14,6 @@ import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 import Clutter from 'gi://Clutter';
 import St from 'gi://St';
-import Shell from 'gi://Shell';
 
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
@@ -22,6 +21,7 @@ import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 import {Slider} from 'resource:///org/gnome/shell/ui/slider.js';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 
+import {createShaderEffect} from './effect.js';
 import {FocusTimer} from './timer.js';
 
 // AURA_HELPER lets a test session swap in a fake helper that sends synthetic music.
@@ -176,52 +176,35 @@ if (uTimerW > 0.0 && y <= uPanelFrac) {
 cogl_color_out = mix(music, timerBar, uTimerW);
 `;
 
-const AuraEffect = GObject.registerClass(
-class AuraEffect extends Shell.GLSLEffect {
-    _init(params) {
-        super._init(params);
-        this._base = [...Array(STOPS).keys()].map(i => this.get_uniform_location(`uB${i}`));
-        this._peak = [...Array(STOPS).keys()].map(i => this.get_uniform_location(`uP${i}`));
-        this._oldBase = [...Array(STOPS).keys()].map(i => this.get_uniform_location(`uOB${i}`));
-        this._oldPeak = [...Array(STOPS).keys()].map(i => this.get_uniform_location(`uOP${i}`));
-        this._loc = {};
-        for (const name of ['uOpacity', 'uPulse', 'uBandsLow', 'uBandsHigh', 'uRipple', 'uRippleAmp', 'uReact', 'uBright', 'uPanelFrac', 'uSpill', 'uSpillFrac', 'uBloom', 'uLift', 'uShimmer', 'uSweep', 'uTimer', 'uTimerBreak', 'uTimerW'])
-            this._loc[name] = this.get_uniform_location(name);
+// Hands one frame of state to the shader (see FRAGMENT above for what each does).
+function showFrame(effect, state, look, timer) {
+    const f = (name, ...values) => effect.setFloats(name, values);
+    for (let i = 0; i < STOPS; i++) {
+        f(`uB${i}`, ...state.base[i]);
+        f(`uP${i}`, ...state.peak[i]);
+        f(`uOB${i}`, ...state.oldBase[i]);
+        f(`uOP${i}`, ...state.oldPeak[i]);
     }
-
-    vfunc_build_pipeline() {
-        this.add_glsl_snippet(Shell.SnippetHook.FRAGMENT, DECLARATIONS, FRAGMENT, true);
-    }
-
-    show(state, look, timer) {
-        for (let i = 0; i < STOPS; i++) {
-            this.set_uniform_float(this._base[i], 3, state.base[i]);
-            this.set_uniform_float(this._peak[i], 3, state.peak[i]);
-            this.set_uniform_float(this._oldBase[i], 3, state.oldBase[i]);
-            this.set_uniform_float(this._oldPeak[i], 3, state.oldPeak[i]);
-        }
-        const l = this._loc;
-        this.set_uniform_float(l.uOpacity, 1, [state.op]);
-        this.set_uniform_float(l.uPulse, 1, [state.p]);
-        this.set_uniform_float(l.uBandsLow, 4, state.bands.slice(0, 4));
-        this.set_uniform_float(l.uBandsHigh, 4, state.bands.slice(4, 8));
-        this.set_uniform_float(l.uRipple, 2, state.rip);
-        this.set_uniform_float(l.uRippleAmp, 1, [look.ripples ? state.ra : 0]);
-        this.set_uniform_float(l.uReact, 1, [look.reactivity]);
-        this.set_uniform_float(l.uBright, 1, [look.brightness]);
-        this.set_uniform_float(l.uPanelFrac, 1, [look.panelFrac]);
-        this.set_uniform_float(l.uSpill, 1, [look.spill]);
-        this.set_uniform_float(l.uSpillFrac, 1, [look.spillFrac]);
-        this.set_uniform_float(l.uBloom, 1, [look.bloomOn ? state.bloom : 0]);
-        this.set_uniform_float(l.uLift, 1, [state.lift]);
-        this.set_uniform_float(l.uShimmer, 1, [state.shimmer]);
-        this.set_uniform_float(l.uSweep, 1, [state.sweep]);
-        this.set_uniform_float(l.uTimer, 1, [timer.running ? timer.fill : -1]);
-        this.set_uniform_float(l.uTimerBreak, 1, [timer.phase === 'break' ? 1 : 0]);
-        this.set_uniform_float(l.uTimerW, 1, [timer.running ? Math.min(1, Math.max(0, 1 - state.op / TIMER_FADE_OP)) : 0]);
-        this.queue_repaint();
-    }
-});
+    f('uOpacity', state.op);
+    f('uPulse', state.p);
+    f('uBandsLow', ...state.bands.slice(0, 4));
+    f('uBandsHigh', ...state.bands.slice(4, 8));
+    f('uRipple', ...state.rip);
+    f('uRippleAmp', look.ripples ? state.ra : 0);
+    f('uReact', look.reactivity);
+    f('uBright', look.brightness);
+    f('uPanelFrac', look.panelFrac);
+    f('uSpill', look.spill);
+    f('uSpillFrac', look.spillFrac);
+    f('uBloom', look.bloomOn ? state.bloom : 0);
+    f('uLift', state.lift);
+    f('uShimmer', state.shimmer);
+    f('uSweep', state.sweep);
+    f('uTimer', timer.running ? timer.fill : -1);
+    f('uTimerBreak', timer.phase === 'break' ? 1 : 0);
+    f('uTimerW', timer.running ? Math.min(1, Math.max(0, 1 - state.op / TIMER_FADE_OP)) : 0);
+    effect.queue_repaint();
+}
 
 // A menu row with a label, a slider and the current value, e.g. "Brightness ──●── 80%".
 const SliderItem = GObject.registerClass(
@@ -487,7 +470,7 @@ export default class AuraBarExtension extends Extension {
         // takes clicks, so windows underneath work normally.
         const panelBox = Main.layoutManager.panelBox;
         this._layer = new St.Widget({name: 'aura-bar-layer', reactive: false, style: 'background-color: black;'});
-        this._effect = new AuraEffect();
+        this._effect = createShaderEffect(DECLARATIONS, FRAGMENT);
         this._layer.add_effect(this._effect);
         panelBox.get_parent().insert_child_below(this._layer, panelBox);
         for (const coordinate of [Clutter.BindCoordinate.X, Clutter.BindCoordinate.Y, Clutter.BindCoordinate.WIDTH])
@@ -601,7 +584,7 @@ export default class AuraBarExtension extends Extension {
         };
         if (this._timeline?.is_playing())
             return; // next frame picks it up
-        this._effect.show(this._shown, this._look, this._timer ?? {running: false});
+        showFrame(this._effect, this._shown, this._look, this._timer ?? {running: false});
     }
 
     // Test sessions only (AURA_OPEN_MENU=1|timer|colours|mode|effects): open the menu for a screenshot.
@@ -627,7 +610,7 @@ export default class AuraBarExtension extends Extension {
         this._indicator.setTimer(this._timer.describe(), this._timer.running);
         this._syncVisibility();
         if (!this._timeline?.is_playing())
-            this._effect.show(this._shown, this._look, this._timer); // no music: repaint once a second
+            showFrame(this._effect, this._shown, this._look, this._timer); // no music: repaint once a second
     }
 
     _wallpaperUri() {
@@ -795,7 +778,7 @@ export default class AuraBarExtension extends Extension {
                 s.peak[i][k] = glide(s.peak[i][k], t.peak[i][k]);
             }
         }
-        this._effect.show(s, this._look, this._timer ?? {running: false});
+        showFrame(this._effect, s, this._look, this._timer ?? {running: false});
 
         // Fully faded out and the music stopped: stop drawing, use no CPU/GPU at all.
         if (!t.on && t.op < 0.003 && s.op < 0.003) {

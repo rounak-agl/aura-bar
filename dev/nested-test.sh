@@ -16,14 +16,14 @@ export XDG_CONFIG_HOME="$OUT/config"                  # isolated settings (dconf
 EXT="$OUT/data/gnome-shell/extensions"; mkdir -p "$EXT"
 for f in "${XDG_DATA_HOME:-$HOME/.local/share}"/*; do [[ "$(basename "$f")" == gnome-shell ]] || ln -s "$f" "$OUT/data/"; done
 for f in "${XDG_DATA_HOME:-$HOME/.local/share}"/gnome-shell/*; do [[ "$(basename "$f")" == extensions ]] || ln -s "$f" "$OUT/data/gnome-shell/"; done
-ln -s "$(cd "$DEV/../extension" && pwd)" "$EXT/aura-bar@runtime-terror"
+ln -s "$(cd "$DEV/../extension" && pwd)" "$EXT/aura-bar@rounak-agl.github.io"
 ln -s "$DEV/fake-lyrics@aura-bar.dev" "$EXT/fake-lyrics@aura-bar.dev"
 export XDG_DATA_HOME="$OUT/data"
 [[ "${1:-}" == "--real" ]] || export AURA_HELPER="$DEV/fake-helper.py"
 
 dbus-run-session -- bash -c '
   OUT='"'$OUT'"' DEV='"'$DEV'"'
-  gsettings set org.gnome.shell enabled-extensions "[\"aura-bar@runtime-terror\", \"fake-lyrics@aura-bar.dev\"]"
+  gsettings set org.gnome.shell enabled-extensions "[\"aura-bar@rounak-agl.github.io\", \"fake-lyrics@aura-bar.dev\"]"
   gsettings set org.gnome.shell disable-user-extensions false
   gsettings set org.gnome.shell welcome-dialog-last-shown-version "999"
   gnome-shell --headless --virtual-monitor 1280x720 --mode=ubuntu > "$OUT/shell.log" 2>&1 &

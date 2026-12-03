@@ -75,7 +75,7 @@ settings schema and links the extension into
 (X11: <kbd>Alt</kbd>+<kbd>F2</kbd>, `r`; Wayland: log out and back in) and run:
 
 ```bash
-gnome-extensions enable aura-bar@runtime-terror
+gnome-extensions enable aura-bar@rounak-agl.github.io
 ```
 
 ## Use
